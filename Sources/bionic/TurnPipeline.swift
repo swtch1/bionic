@@ -70,6 +70,15 @@ func runStreamPipeline(
     asr: UnifiedAsrManager,
     vadConfig: VadSegmentationConfig = .default,
     onComplete: (@Sendable (_ firstChunkEpoch: TimeInterval?, _ vadDesyncChunks: Int) async -> Void)? = nil,
+    // Purely OBSERVATIONAL: reports "this stream has an unfinalized turn in progress, which began
+    // at startEpoch". TurnMerger uses it to hold a "me" turn while the other stream is still
+    // mid-utterance, so a bleed duplicate can be adjudicated against a turn that has not been
+    // transcribed yet (TurnMerger.noteOtherSpeech). `false` is reported only AFTER the turn has
+    // been emitted, not when VAD fires speechEnd - the text does not exist until ASR returns, and
+    // a consumer released at the VAD boundary would still have nothing to compare against.
+    // Touches no pipeline state; in particular it must never move totalSamplesConsumed, which is
+    // held in exact lockstep with VAD's own counter (see processFixedChunk).
+    onSpeechState: (@Sendable (_ active: Bool, _ startEpoch: TimeInterval) async -> Void)? = nil,
     // TEST SEAM ONLY (SelfTestVadThrow). When non-nil, each chunk is run through this closure
     // instead of vad.processStreamingChunk, so a test can deterministically inject a throw and
     // cover the two branches that otherwise have NONE and both fail silently + unrecoverably: the
@@ -116,17 +125,24 @@ func runStreamPipeline(
         let samples = length > 0 ? Array(turnBuffer.prefix(length)) : []
         inTurn = false
         turnBuffer = []
-        guard !samples.isEmpty else { return }
-        do {
-            let text = try await asr.transcribe(samples)
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            let start = turnStartEpoch
-            let end = max(endEpoch, start + 0.01)
-            await emit(FinalizedTurn(speaker: speaker, start: start, end: end, text: trimmed))
-        } catch {
-            err("listen[\(speaker)]: ASR failed for turn \(turnStartEpoch)-\(endEpoch): \(error) - dropping turn.")
+        // The speech-state signal drops on EVERY exit below, not just the emitting one: a blank
+        // slice, blank ASR text and an ASR failure all end the utterance just as truly, and a
+        // consumer waiting on it (TurnMerger's bleed hold) would stall until its own timeout on
+        // each of them. Reported AFTER emit so that a released consumer can already see the turn.
+        if !samples.isEmpty {
+            do {
+                let text = try await asr.transcribe(samples)
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    let start = turnStartEpoch
+                    let end = max(endEpoch, start + 0.01)
+                    await emit(FinalizedTurn(speaker: speaker, start: start, end: end, text: trimmed))
+                }
+            } catch {
+                err("listen[\(speaker)]: ASR failed for turn \(turnStartEpoch)-\(endEpoch): \(error) - dropping turn.")
+            }
         }
+        await onSpeechState?(false, turnStartEpoch)
     }
 
     // Process exactly one chunkSize-sized chunk through VAD and the turn-accumulation state
@@ -177,6 +193,7 @@ func runStreamPipeline(
                 }
                 turnStartEpoch = epoch(forAbsoluteSample: turnStartAbsSample)
                 inTurn = true
+                await onSpeechState?(true, turnStartEpoch)
             case .speechEnd:
                 if inTurn {
                     turnBuffer.append(contentsOf: chunk)

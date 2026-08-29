@@ -90,8 +90,37 @@ func runSelfTestPipeline() async throws {
     }
     let collected = Collected()
 
-    await runStreamPipeline(speaker: "me", chunks: stream, vad: vad, asr: asr) { turn in
+    // Records every onSpeechState transition. TurnMerger holds a "me" turn while this signal reads
+    // active, so a missed `false` stalls that turn until its timeout - and the exits that can miss
+    // it (a blank audio slice, blank ASR text, an ASR failure) are the quiet ones nobody notices.
+    // This run ends mid-utterance, so it also covers the force-finalize path specifically.
+    final class SpeechStates: @unchecked Sendable {
+        var states: [Bool] = []
+        let lock = NSLock()
+        func add(_ active: Bool) { lock.lock(); states.append(active); lock.unlock() }
+    }
+    let speech = SpeechStates()
+
+    await runStreamPipeline(speaker: "me", chunks: stream, vad: vad, asr: asr,
+        onSpeechState: { active, _ in speech.add(active) }
+    ) { turn in
         collected.add(turn)
+    }
+
+    // Balanced and ending inactive: every reported speech start is followed by exactly one end,
+    // with no two of either in a row.
+    let states = speech.states
+    guard !states.isEmpty else {
+        fail("no speech-state transitions were reported - the merger's bleed hold would never engage.")
+    }
+    guard states.first == true else {
+        fail("first speech-state transition was \(states.first!) - expected a start, got an end.")
+    }
+    guard states.last == false else {
+        fail("speech state ended ACTIVE - a consumer holding on it would stall until its timeout. States: \(states)")
+    }
+    for (i, pair) in zip(states, states.dropFirst()).enumerated() where pair.0 == pair.1 {
+        fail("speech state repeated \(pair.0) at index \(i) - transitions must alternate. States: \(states)")
     }
 
     let turns = collected.turns
@@ -112,6 +141,7 @@ func runSelfTestPipeline() async throws {
 
     err(String(format: "SELFTEST-PIPELINE: PASS [trailing-pad] - %d turn(s) from a mid-utterance truncation; final end epoch within %.3fs of the last real sample (overshoot %.3fs, one padded chunk would be %.3fs).",
                turns.count, tolerance, overshoot, Double(VadManager.chunkSize) / Double(sampleRate)))
+    err("SELFTEST-PIPELINE: PASS [speech-state] - \(states.count) transitions, alternating and ending inactive (covers the force-finalize exit).")
     err("SELFTEST-PIPELINE: PASS (all cases)")
     exit(0)
 }

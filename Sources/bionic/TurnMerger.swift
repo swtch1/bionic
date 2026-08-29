@@ -28,7 +28,11 @@ final class TurnWriter: @unchecked Sendable {
     /// is structural (which capture stream the audio arrived on - mic vs. system audio), not
     /// inferred from a voiceprint distance threshold, so there is no attribution ambiguity left
     /// to express a lower confidence over (contrast with run()'s cosineDistance-derived conf).
-    func write(_ turn: FinalizedTurn) {
+    /// Speaker bleed is the one artifact that DOES make a structural label doubtful, and it is
+    /// carried in `bleed` rather than by weakening `conf` - consumers already treat conf as
+    /// information-free in live mode (feedback/feedbackapp/models.py says so explicitly), so a
+    /// value smuggled into it would be read by nothing.
+    func write(_ turn: FinalizedTurn, bleed: Bool = false) {
         let start = round2(turn.start)
         var end = round2(turn.end)
         if !(start < end) { end = start + 0.01 } // guarantee start < end, same as run()
@@ -40,7 +44,8 @@ final class TurnWriter: @unchecked Sendable {
             speaker: turn.speaker,
             text: turn.text,
             final: true,
-            conf: 1.0
+            conf: 1.0,
+            bleed: bleed ? true : nil
         )
         do {
             let json = try encoder.encode(record)
@@ -98,6 +103,18 @@ actor TurnMerger {
     private var pending: [Pending] = []
     private let watermark: TimeInterval
     private let writer: TurnWriter
+    // "other" turns already written, kept only long enough to still be comparable against a "me"
+    // turn that flushes after them. The watermark alone is NOT enough lookahead: it delays each
+    // turn from its own arrival, so an "other" turn that arrived earlier can flush a tick before
+    // the mic's duplicate of it finalizes, and the pair would never be in `pending` together.
+    // Pruned by turn time, not by count, so a burst can't age a still-relevant turn out.
+    private var recentOther: [FinalizedTurn] = []
+    // "the other stream is mid-utterance, and it began at otherSpeechStart" - fed by the other
+    // pipeline's onSpeechState (TurnPipeline.swift). A "me" turn overlapping that in-progress turn
+    // cannot be adjudicated yet: the text it would be compared against does not exist until ASR
+    // returns. Held rather than guessed.
+    private var otherSpeaking = false
+    private var otherSpeechStart: TimeInterval = 0
     private var flushLoopTask: Task<Void, Never>?
     private var flushLoopStarted = false
 
@@ -128,6 +145,44 @@ actor TurnMerger {
         pending.append(Pending(turn: turn, receivedAt: Date()))
     }
 
+    /// Called by the "other" pipeline as its utterances begin and end. Flushing on the falling edge
+    /// (rather than waiting for the next 250ms tick) matters: the turn that just finalized is
+    /// already in `pending`, so everything held for it can be adjudicated and released now.
+    func noteOtherSpeech(active: Bool, startEpoch: TimeInterval) {
+        otherSpeaking = active
+        otherSpeechStart = startEpoch
+        if !active { flushReady() }
+    }
+
+    /// Whether this pending turn is being held for bleed adjudication rather than by the watermark.
+    /// Only "me" turns, only while the other stream is mid-utterance that began before this turn
+    /// ended (any later utterance cannot be the source of this turn's audio), and only up to the
+    /// cap - past that the turn ships unflagged rather than being held hostage to a long monologue.
+    private func bleedHoldApplies(_ p: Pending, now: Date) -> Bool {
+        guard p.turn.speaker == "me", otherSpeaking, otherSpeechStart <= p.turn.end else { return false }
+        return now.timeIntervalSince(p.receivedAt) < TurnMerger.bleedHoldCap
+    }
+
+    /// How far back a written "other" turn stays available for bleed comparison. Generous relative
+    /// to the watermark because "other" turns can be long (VAD rides through a monologue's pauses)
+    /// and it is the turn's START that has to still be reachable from a later mic duplicate.
+    private static let bleedHistorySeconds: TimeInterval = 120
+
+    /// Longest a "me" turn is held waiting for the concurrent "other" turn to finalize.
+    ///
+    /// The wait exists because the mic's copy of bleed is quieter and noisier, so its VAD cuts on
+    /// pauses the clean system-audio VAD rides through - the "other" turn is systematically longer
+    /// and finalizes LATER than the mic copy it contains. Measured on a reproduced bleed session
+    /// (thoughts/research/vpio-repro): the mic turn ended 5.41s before the "other" turn covering
+    /// it. That is ONE measurement, so the cap carries real margin over it rather than hugging it.
+    ///
+    /// It is a cap and not a guarantee: a far-side monologue that VAD never breaks can run far
+    /// longer than this, and bleed inside one escapes the live flag. Raising the cap to cover that
+    /// would delay the user's own turns in the live feed by the length of the monologue, which is
+    /// a worse trade - the whole point of gating on `otherSpeaking` is that the wait is paid only
+    /// while the far side is actually talking.
+    private static let bleedHoldCap: TimeInterval = 8
+
     // Flush the longest *start-ordered prefix* of pending turns that are ALL watermark-eligible.
     //
     // A naive "flush every eligible turn now" is WRONG: a later-start turn can become eligible on a
@@ -152,6 +207,9 @@ actor TurnMerger {
         var prefixCount = 0
         for p in sorted {
             guard now.timeIntervalSince(p.receivedAt) >= watermark else { break }
+            // Stops the prefix exactly as an un-elapsed watermark does, so a held turn never lets a
+            // later-start turn overtake it.
+            guard !bleedHoldApplies(p, now: now) else { break }
             prefixCount += 1
         }
         guard prefixCount > 0 else { return }
@@ -160,7 +218,8 @@ actor TurnMerger {
         writeInStartOrder(toFlush)
     }
 
-    /// Flush everything buffered right now, in start-time order, ignoring the watermark.
+    /// Flush everything buffered right now, in start-time order, ignoring the watermark and any
+    /// bleed hold - at shutdown every turn either exists or never will, so holding buys nothing.
     /// Correct ONLY once no more turns can arrive (both stream pipelines have stopped) - callers
     /// must await both pipeline Tasks to completion before calling this (see Listen.swift).
     func flushAll() {
@@ -173,9 +232,35 @@ actor TurnMerger {
 
     /// The one place turns reach the writer: always start-time-sorted, so both the periodic
     /// watermark flush and the final shutdown flush emit in identical (start-ascending) order.
+    ///
+    /// Bleed marking happens HERE rather than in submit(): this is the point where the batch about
+    /// to be written and the recorded history are both in hand, so a "me" turn is compared against
+    /// every concurrent "other" turn regardless of which stream finalized first.
     private func writeInStartOrder(_ items: [Pending]) {
-        for p in items.sorted(by: { $0.turn.start < $1.turn.start }) {
-            writer.write(p.turn)
+        let ordered = items.sorted(by: { $0.turn.start < $1.turn.start })
+        // Every "other" turn that could be the source, from all three places one can be right now:
+        // already written (recentOther), in this batch, and STILL PENDING. The last is not an edge
+        // case - the batch is a watermark-eligible prefix, so the "other" turn that released a held
+        // "me" turn has by definition only just arrived and is not itself eligible yet. Omitting
+        // pending is what makes the common ordering (mic copy finalizes first) go unflagged.
+        let candidates = recentOther
+            + pending.map(\.turn).filter { $0.speaker == "other" }
+            + ordered.map(\.turn).filter { $0.speaker == "other" }
+        for p in ordered {
+            let bleed = p.turn.speaker == "me" && BleedDetector.isBleed(me: p.turn, others: candidates)
+            writer.write(p.turn, bleed: bleed)
         }
+        recordOther(ordered.map(\.turn))
+    }
+
+    /// Append this batch's "other" turns to the comparison history and drop the ones too old to
+    /// still match anything. The cutoff is measured against the newest turn TIME seen, not
+    /// wall-clock: the transcript carries its own epoch, and a replayed or clock-skewed session
+    /// would otherwise prune everything immediately. Same reasoning as hygiene.py's stream clock.
+    private func recordOther(_ turns: [FinalizedTurn]) {
+        recentOther.append(contentsOf: turns.filter { $0.speaker == "other" })
+        guard let newest = turns.map(\.end).max() else { return }
+        let cutoff = newest - TurnMerger.bleedHistorySeconds
+        recentOther.removeAll { $0.end < cutoff }
     }
 }

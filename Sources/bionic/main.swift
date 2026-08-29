@@ -50,6 +50,11 @@ struct Turn: Codable {
     let text: String
     let final: Bool     // always true in v0
     let conf: Double    // speaker-attribution confidence [0,1]
+    // Set (and encoded) only on a "me" turn that duplicates a concurrent "other" turn - the call's
+    // own audio reaching the mic on speaker output. Absent otherwise, so the contract is unchanged
+    // for every turn that isn't bleed. The label stays a hard "me": the mic-stream claim owns it,
+    // and this flags the turn rather than relabeling or dropping it (BleedDetector.swift).
+    var bleed: Bool? = nil
 }
 
 func err(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
@@ -575,6 +580,8 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "enroll" {
     runBlocking(runSelfTestMerge)
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-pipeline" {
     runBlocking(runSelfTestPipeline)
+} else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-bleed" {
+    try await runSelfTestBleed()
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-reconcile" {
     runBlocking(runSelfTestReconcile)
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-record" {

@@ -131,6 +131,7 @@ test: build ## Run the automated self-tests
 	swift run $(BIN) --selftest-merge
 	swift run $(BIN) --selftest-pipeline
 	swift run $(BIN) --selftest-reconcile
+	swift run $(BIN) --selftest-bleed
 	swift run $(BIN) --selftest-binding
 	swift run $(BIN) --selftest-loadturns
 	swift run $(BIN) --selftest-review

@@ -62,6 +62,13 @@ private final class Collected: @unchecked Sendable {
     func add(_ t: FinalizedTurn) { lock.lock(); turns.append(t); lock.unlock() }
 }
 
+private final class SpeechStates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var states: [Bool] = []
+    func add(_ active: Bool) { lock.lock(); states.append(active); lock.unlock() }
+    var all: [Bool] { lock.lock(); defer { lock.unlock() }; return states }
+}
+
 func runSelfTestVadThrow() async throws {
     func fail(_ reason: String) -> Never {
         err("SELFTEST-VADTHROW: FAIL - \(reason)")
@@ -98,10 +105,23 @@ func runSelfTestVadThrow() async throws {
         continuation.finish()
 
         let collected = Collected()
+        // The speech-state signal must stay balanced even across VAD throws and the force-finalize
+        // exit, because TurnMerger holds "me" turns while it reads active - a missed `false` stalls
+        // those turns until the hold cap. Asserted for every case this helper runs, not just one.
+        let states = SpeechStates()
         await runStreamPipeline(
             speaker: "me", chunks: stream, vad: vad, asr: asr,
+            onSpeechState: { active, _ in states.add(active) },
             vadProcessor: { chunk, state, _ in try script.process(chunk, state) }
         ) { turn in collected.add(turn) }
+
+        let seen = states.all
+        if let last = seen.last, last != false {
+            fail("speech state ended ACTIVE across VAD throws - a consumer holding on it would stall. States: \(seen)")
+        }
+        for (i, pair) in zip(seen, seen.dropFirst()).enumerated() where pair.0 == pair.1 {
+            fail("speech state repeated \(pair.0) at index \(i) across VAD throws - transitions must alternate. States: \(seen)")
+        }
         return collected.turns
     }
 

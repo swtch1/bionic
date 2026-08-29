@@ -17,13 +17,24 @@ import FluidAudio
 // turn's `conf` is 1.0 - intentional, not a placeholder; see TurnWriter.write for the full why.
 //
 // KNOWN CORRECTNESS GAP - stated plainly, not papered over: on speaker output (not headphones),
-// the mic will pick up the call's own remote-party audio, duplicating "other" speech onto the
-// "me" stream. MicCapture.start() (Capture.swift) enables AVAudioEngine's built-in echo
-// cancellation (`setVoiceProcessingEnabled(true)`) as the primary defense, but this is NOT
-// guaranteed to fully suppress speaker bleed on every device/routing combination.
-// HEADPHONES ARE THE SAFE FALLBACK - if "me" mislabeling matters for a given meeting, use
-// headphones so the mic physically cannot pick up the call's own output. This is a real,
-// disclosed limitation of the live path, not a solved problem.
+// the mic picks up the call's own remote-party audio, duplicating "other" speech onto the "me"
+// stream.
+//
+// This is DETECTED, not prevented. TurnMerger compares each "me" turn against the concurrent
+// "other" turns and marks a duplicate with `bleed: true`, holding the turn briefly when the far
+// side is still mid-utterance so there is something to compare against (BleedDetector.swift).
+// Flagged, never dropped - the same policy `diarize` applies to bleed in the other direction.
+//
+// It used to be prevented acoustically, by enabling AVAudioEngine voice processing on the mic
+// input. That was removed because it is not a per-process setting: it reconfigures the shared
+// input device and destroys or guts every other application's capture of it, so recording a call
+// silently stopped the call app from hearing the user. See Capture.swift and
+// thoughts/research/vpio-kills-other-mic-clients.md.
+//
+// So the residual gap is real and worth stating: a bleed turn still reaches the transcript, marked
+// rather than absent, and bleed inside a far-side monologue longer than the merger's hold cap can
+// reach it unmarked. HEADPHONES REMAIN THE SAFE FALLBACK - with them the mic physically cannot
+// pick up the call's own output, and the question does not arise.
 func runListen() async throws {
     // MARK: CLI parsing - listen [--out <path>] [--title <desc>] [--append] [--record <session-dir>].
     // Same flag shapes as the batch path. --record is OPT-IN ONLY (never a default): it retains raw
@@ -173,7 +184,10 @@ func runListen() async throws {
     }
     let systemTask = Task { [systemStream] in
         await runStreamPipeline(speaker: "other", chunks: systemStream, vad: vad, asr: asr,
-            onComplete: { epoch, desync in systemDone.record(firstChunkEpoch: epoch, vadDesyncChunks: desync) }
+            onComplete: { epoch, desync in systemDone.record(firstChunkEpoch: epoch, vadDesyncChunks: desync) },
+            // Only the "other" stream reports this: the merger holds a "me" turn while the far side
+            // is mid-utterance so bleed can be checked against text that does not exist yet.
+            onSpeechState: { active, start in await merger.noteOtherSpeech(active: active, startEpoch: start) }
         ) { turn in
             await merger.submit(turn)
         }

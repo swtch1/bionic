@@ -13,28 +13,32 @@ import FluidAudio
 
 /// Starts microphone capture via AVAudioEngine and returns an AsyncStream of RawAudioChunk
 /// (resampled to 16kHz mono Float32 via FluidAudio's own AudioConverter, matching what VAD/ASR
-/// expect). Also the primary defense against the correctness cliff called out in the task: on
-/// speaker output (not headphones), the mic will otherwise pick up the call's own remote-party
-/// audio and duplicate it onto the "me" stream. `setVoiceProcessingEnabled(true)` turns on
-/// AVAudioEngine's built-in echo cancellation on the input node BEFORE the engine starts.
+/// expect).
 ///
-/// This is a MITIGATION, not a guarantee - it is not certain to fully suppress speaker bleed on
-/// every device/routing combination. HEADPHONES ARE THE SAFE FALLBACK if "me" mislabeling
-/// matters for a given meeting; see the module doc in Listen.swift.
+/// DELIBERATELY DOES NOT ENABLE VOICE PROCESSING. `setVoiceProcessingEnabled(true)` looks like a
+/// per-process echo-cancellation switch and is not: VPIO reconfigures the SHARED input device and
+/// interposes its processing chain on the stream every other process on that device receives.
+/// Measured on this project's hardware, starting a VPIO client alongside an existing mic client
+/// either killed that client's stream outright (AVAudioEngine victims stop receiving callbacks and
+/// never recover) or attenuated its audio by 22-40dB (raw CoreAudio HAL victims) - including room
+/// tone with no echo relationship to system output, so this is the whole processing chain applied
+/// device-wide, not echo cancellation doing its job. During a real call that means the meeting app
+/// stops hearing the user, silently, while bionic's own transcript looks perfectly healthy. There
+/// is no configuration in which it is safe here: if bionic is recording a meeting, a meeting app
+/// always holds the mic. See thoughts/research/vpio-kills-other-mic-clients.md.
 ///
-/// ALSO HANDLES: a mid-session input-device change (e.g. switching from the built-in mic to
-/// AirPods mid-meeting). AVAudioEngine posts `.AVAudioEngineConfigurationChange` when the DEFAULT
-/// INPUT DEVICE changes under a running engine, and does NOT reconfigure a running tap for the
-/// new device on its own - Apple's own guidance (and the well-known "format.sampleRate ==
-/// hwFormat.sampleRate" crash reports on the developer forums) is that the app must tear the tap
-/// down and reinstall it. Left unhandled, a device switch leaves the tap running against stale
-/// state with no signal to the operator that anything changed - exactly what happened in a real
-/// test: bleed-through (a duplicate "other" line re-appearing as "me") first showed up only after
-/// switching to AirPods mid-call, never before. Two independent reasons a switch raises risk even
-/// with reconfiguration: (1) without reacting to the notification, voice processing / the ducking
-/// config above could silently be reset off by the OS-driven reconfiguration; (2) Bluetooth
-/// devices like AirPods have a round-trip latency the built-in echo canceller isn't tuned for, so
-/// AEC quality can genuinely be worse post-switch even once state is correctly reapplied.
+/// Speaker bleed (remote audio reaching the mic on speaker output) is therefore handled where it
+/// costs nobody else's audio: TurnMerger flags a "me" turn that duplicates a concurrent "other"
+/// turn. That is detection after the fact rather than acoustic prevention, so HEADPHONES REMAIN
+/// THE SAFE FALLBACK - see the module doc in Listen.swift.
+///
+/// HANDLES: a mid-session input-device change (e.g. switching from the built-in mic to AirPods
+/// mid-meeting). AVAudioEngine posts `.AVAudioEngineConfigurationChange` when the DEFAULT INPUT
+/// DEVICE changes under a running engine, and does NOT reconfigure a running tap for the new
+/// device on its own - Apple's guidance (and the well-known "format.sampleRate ==
+/// hwFormat.sampleRate" crash reports) is that the app must tear the tap down and reinstall it.
+/// Left unhandled, a device switch leaves the tap running against stale state with no signal to
+/// the operator that anything changed.
 final class MicCapture: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let converter = AudioConverter()
@@ -58,7 +62,7 @@ final class MicCapture: @unchecked Sendable {
         let (stream, continuation) = AsyncStream<RawAudioChunk>.makeStream()
         self.continuation = continuation
 
-        try configureVoiceProcessingAndInstallTap()
+        try installTap()
 
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
@@ -71,35 +75,9 @@ final class MicCapture: @unchecked Sendable {
     }
 
     // MARK: Shared by start() (initial setup) and handleConfigurationChange() (re-setup after a
-    // device switch) - one implementation of "enable AEC, minimize ducking, install the tap",
-    // so a post-switch reconfiguration can't silently diverge from initial startup.
-    private func configureVoiceProcessingAndInstallTap() throws {
+    // device switch), so a post-switch reconfiguration can't silently diverge from startup.
+    private func installTap() throws {
         let input = engine.inputNode
-
-        do {
-            try input.setVoiceProcessingEnabled(true)
-            // Voice Processing I/O doesn't just add echo cancellation - by default it also
-            // engages macOS's automatic "other audio" ducking, which treats this process as
-            // being in a voice chat and lowers the volume of everything else playing, INCLUDING
-            // the call app's own remote-party audio coming out of the speakers/headphones. That
-            // is a real, audible regression to the actual meeting (not just to the transcript),
-            // and we don't need it: "other" audio is captured independently via ScreenCaptureKit
-            // (SystemAudioCapture below), so AEC here only needs to protect the "me" stream, not
-            // suppress playback. Minimize ducking rather than accept Apple's default.
-            input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                enableAdvancedDucking: false,
-                duckingLevel: .min
-            )
-        } catch {
-            printBoxedWarning([
-                "# WARNING: could not enable AVAudioEngine echo cancellation on the mic input   ",
-                "# (\(error)).                                                                  ",
-                "# Continuing WITHOUT echo cancellation - on speaker output (not headphones),   ",
-                "# the mic may pick up the call's own remote-party audio and mislabel it 'me'.  ",
-                "# Headphones are the safe fallback if this matters for your meeting.           ",
-            ])
-        }
-
         let format = input.outputFormat(forBus: 0)
         guard let continuation else { return } // set by start() before this is ever called
         let converter = self.converter
@@ -123,15 +101,14 @@ final class MicCapture: @unchecked Sendable {
         defer { lock.unlock() }
         guard !isStopping else { return } // our own stop() can trigger this; ignore during teardown
         printBoxedWarning([
-            "# NOTICE: microphone input device changed mid-session - reconfiguring capture.   ",
-            "# 'me' turns right around this point carry higher bleed-through risk: switching   ",
-            "# devices (e.g. to a Bluetooth headset) can degrade echo cancellation even after  ",
-            "# it's been reapplied below.                                                      ",
+            "# NOTICE: microphone input device changed mid-session - reconfiguring capture.    ",
+            "# 'me' turns right around this point carry higher bleed-through risk: a new       ",
+            "# device may route the call's audio somewhere the mic can hear it.                ",
         ])
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
         do {
-            try configureVoiceProcessingAndInstallTap()
+            try installTap()
             try engine.start()
         } catch {
             err("Failed to reconfigure microphone capture after a device change: \(error)")

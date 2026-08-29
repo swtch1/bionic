@@ -1,8 +1,8 @@
 # Manual test: verifying live mic capture on a real call
 
 Some parts of `listen` can only be checked by a human on an actual call - no
-automated test can join a meeting, speak into a mic, or confirm that your
-Mac's echo cancellation (AEC) hardware behaves. This is that check. It takes
+automated test can join a meeting, speak into a mic, or confirm that the call
+app you use still hears you while bionic records. This is that check. It takes
 about 5 minutes.
 
 ## What you're verifying
@@ -93,6 +93,17 @@ Bleed is more likely after a switch to a Bluetooth device than before it; that
 is expected and not a regression. What would be a regression is no notice, or
 no `"me"` turns at all after the switch.
 
+## Check that the other people can still hear you
+
+**Do this first, and on every meaningful change to capture.** Once `listen` is
+running, ask someone on the call to confirm they can still hear you.
+
+This is not paranoia. An earlier version enabled voice processing on the mic,
+which reconfigures the *shared* input device and left the call app receiving
+silence - while bionic's own transcript looked completely healthy. Nothing in
+the transcript, the WAVs or the logs showed a problem, because the damage was
+entirely in another process. A human on the call is the only detector.
+
 ## If you see duplicate "me"/"other" turns for the same speech
 
 The most likely problem: **the other person's speech shows up twice** - once
@@ -101,8 +112,13 @@ onto `"other"`. This happens when you're using **speakers instead of
 headphones**: your microphone physically picks up the call's audio coming out
 of your speakers, and that bleed gets mislabeled.
 
-The tool turns on echo cancellation to fight this, but it is **not guaranteed**
-to fully remove speaker bleed on every Mac and audio setup.
+The tool detects this and marks the duplicate `"me"` turn with `"bleed": true`,
+but detection is **not prevention**: the turn still appears, and bleed the two
+channels transcribed too differently to match goes unmarked.
+
+It deliberately does **not** turn on echo cancellation. Voice processing on the
+mic input is not a per-process setting - it reconfigures the shared input device
+and breaks every other app's microphone, including the call you are recording.
 
 **Fix: put on headphones and run the test again.** With headphones, the mic
 physically cannot hear the call's audio, so the `"me"` / `"other"` split is

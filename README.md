@@ -282,6 +282,7 @@ meeting is running. Consumers should parse by key name; key order is not stable.
 | `text` | string | Transcribed text, trimmed, never empty |
 | `final` | bool | Always `true` - no partial hypotheses are emitted |
 | `conf` | float | Confidence **in the speaker label**, not in the text |
+| `bleed` | bool | Present (and `true`) only on a `me` turn whose text duplicates a concurrent `other` turn - the call's own audio reaching your mic on speaker output. Absent otherwise, so the shape is unchanged for every turn that isn't bleed. The label stays a hard `me`; the turn is flagged, not dropped or relabeled. |
 
 After `diarize`/`review`, a turn may also carry these optional fields (a diarized line is a strict
 superset of the live schema; consumers that ignore unknown keys are unaffected):
@@ -310,15 +311,25 @@ path is a hard error; with it, `seq` resumes after the file's last parseable lin
 ## Known limitations
 
 **Speaker bleed on speakers.** Without headphones, your microphone picks up the remote
-party coming out of your own speakers, and that audio gets labeled `me`. Echo
-cancellation (`setVoiceProcessingEnabled`) is enabled as a mitigation, but it does not
-fully suppress bleed on every device and routing combination. **Use headphones** when
-attribution accuracy matters. The failure is visible in the output as two near-identical
-turns a fraction of a second apart, one `me` and one `other`.
+party coming out of your own speakers, and that audio gets labeled `me`. Such a turn is
+detected and marked `"bleed": true` in the transcript - a `me` turn whose text duplicates
+a concurrent `other` turn - but it is **flagged, never dropped**, so it still appears.
+**Use headphones** when attribution accuracy matters; the mic then physically cannot hear
+the call.
 
-**Bluetooth degrades echo cancellation.** AirPods and similar have a round-trip latency
-the built-in canceller isn't tuned for, so bleed is measurably worse on them than on
-wired headphones or the built-in mic.
+Detection is not prevention, and it is best-effort in two ways. It compares text, so bleed
+that ASR transcribed too differently to match goes unmarked. And it can only compare once
+the `other` turn exists: a `me` turn is held briefly (up to 8s) while the far side is still
+mid-utterance, so bleed inside a monologue longer than that can reach the transcript
+unmarked.
+
+> **Why not echo cancellation?** Earlier versions enabled AVAudioEngine voice processing
+> (`setVoiceProcessingEnabled`) on the mic. That is not a per-process setting: it
+> reconfigures the *shared* input device, which destroys or heavily attenuates every other
+> application's capture of that mic. Recording a call would silently stop the call app from
+> hearing you, while bionic's own transcript looked perfectly healthy. It is removed, and
+> should not be reintroduced - see `thoughts/research/vpio-kills-other-mic-clients.md` for
+> the measurements.
 
 **Switching input devices mid-meeting** is detected and the capture tap is rebuilt
 against the new device, with a warning printed to stderr. Attribution around that moment
