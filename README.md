@@ -166,6 +166,9 @@ This writes, into the session directory:
 A write failure mid-meeting never stops capture: the affected stream is marked `truncated` in the
 manifest, a one-line notice goes to stderr, and transcription continues.
 
+Sessions can live in a synced folder such as OneDrive. The sync client may replace a file bionic is
+writing with its own copy at the same path; bionic reopens the path and keeps writing.
+
 **Crash-safe recording.** The WAV header (which tells readers how many samples the file holds) is
 rewritten on disk every ~1s as audio is flushed, and `fsync`'d - so an abnormal exit (SIGKILL, a
 segfault, power loss, or a second Ctrl-C force-quit) costs at most the last ~1s, never the whole

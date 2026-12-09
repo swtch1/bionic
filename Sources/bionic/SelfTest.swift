@@ -59,7 +59,7 @@ func runSelfTestMerge() async throws {
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
         let (handle, startSeq) = openTurnOutput(outPath: tmpPath, appendFlag: false)
-        let writer = TurnWriter(handle: handle, startSeq: startSeq)
+        let writer = TurnWriter(path: tmpPath, handle: handle, startSeq: startSeq)
         let merger = TurnMerger(writer: writer, watermark: watermark)
 
         try await drive(merger)

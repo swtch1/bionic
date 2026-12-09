@@ -11,13 +11,16 @@ import Foundation
 // all access by construction - there is exactly one writer, never shared/called concurrently
 // from anywhere else.
 final class TurnWriter: @unchecked Sendable {
-    private let handle: FileHandle
+    private let file: FollowingFile
+    private var offset: UInt64
     private let encoder = JSONEncoder()
     private var seq: Int
     private(set) var emittedCount = 0
 
-    init(handle: FileHandle, startSeq: Int) {
-        self.handle = handle
+    /// `handle` is open on `path`; turns are appended after whatever it already holds.
+    init(path: String, handle: FileHandle, startSeq: Int) {
+        self.file = FollowingFile(path: path, handle: handle)
+        self.offset = (try? handle.seekToEnd()) ?? 0
         self.seq = startSeq
     }
 
@@ -49,19 +52,37 @@ final class TurnWriter: @unchecked Sendable {
         )
         do {
             let json = try encoder.encode(record)
-            // write(contentsOf:) not write(_:) - see the matching note in main.swift's run():
-            // the non-throwing overload raises an uncatchable NSException on I/O failure.
-            try handle.write(contentsOf: json + Data([0x0A]))
+            let line = json + Data([0x0A])
+            do {
+                try append(line)
+            } catch let short as FollowingFile.Shortened {
+                // Earlier turns are gone from the replacement; their seqs stay missing.
+                err("listen: \(short) - continuing from the replacement's end.")
+                offset = short.size
+                try append(line)
+            }
+            StdioFollower.shared.followIfReplaced()
             if let s = String(data: json, encoding: .utf8) { print(s) } // echo for live visibility
             seq += 1
             emittedCount += 1
         } catch {
-            err("listen: turn failed to encode (speaker=\(turn.speaker), \(turn.start)-\(turn.end)): \(error) - skipping, not advancing seq.")
+            err("listen: turn failed to encode or write (speaker=\(turn.speaker), \(turn.start)-\(turn.end)): \(error) - skipping, not advancing seq.")
         }
     }
 
+    private func append(_ line: Data) throws {
+        let at = offset
+        // write(contentsOf:) not write(_:) - see the matching note in main.swift's run():
+        // the non-throwing overload raises an uncatchable NSException on I/O failure.
+        try file.perform(expectedSize: at) { handle in
+            try handle.seek(toOffset: at)
+            try handle.write(contentsOf: line)
+        }
+        offset = at + UInt64(line.count)
+    }
+
     func close() {
-        try? handle.close()
+        file.close()
     }
 }
 

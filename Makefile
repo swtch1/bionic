@@ -137,6 +137,7 @@ test: build ## Run the automated self-tests
 	swift run $(BIN) --selftest-review
 	swift run $(BIN) --selftest-record
 	swift run $(BIN) --selftest-record-crash
+	swift run $(BIN) --selftest-fileswap
 	swift run $(BIN) --selftest-session
 	swift run $(BIN) --selftest-vadthrow
 	swift run $(BIN) --selftest-transcriptname

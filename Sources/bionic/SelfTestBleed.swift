@@ -121,7 +121,7 @@ func runSelfTestBleed() async throws {
         let path = dir + "/out.jsonl"
         FileManager.default.createFile(atPath: path, contents: Data())
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-        let writer = TurnWriter(handle: handle, startSeq: 0)
+        let writer = TurnWriter(path: path, handle: handle, startSeq: 0)
         let merger = TurnMerger(writer: writer, watermark: 0)
 
         await merger.submit(turn("other", 100, 104, "the config went into the observability stack"))
@@ -166,7 +166,7 @@ func runSelfTestBleed() async throws {
         let path = dir + "/out.jsonl"
         FileManager.default.createFile(atPath: path, contents: Data())
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-        let writer = TurnWriter(handle: handle, startSeq: 0)
+        let writer = TurnWriter(path: path, handle: handle, startSeq: 0)
         let merger = TurnMerger(writer: writer, watermark: 0.3)
 
         let sentence = "the quarterly revenue dashboard was migrated into the observability stack"
@@ -215,7 +215,7 @@ func runSelfTestBleed() async throws {
         let path = dir + "/out.jsonl"
         FileManager.default.createFile(atPath: path, contents: Data())
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-        let writer = TurnWriter(handle: handle, startSeq: 0)
+        let writer = TurnWriter(path: path, handle: handle, startSeq: 0)
         let merger = TurnMerger(writer: writer, watermark: 0.3)
 
         let began = Date()

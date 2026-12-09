@@ -45,7 +45,7 @@ actor AudioRecorder {
     private let sampleRate: Double
     private let flushThreshold: Int // samples buffered before a flush (~1s worth)
 
-    private var handle: FileHandle?
+    private var file: FollowingFile?
     private var buffer: [Float] = []
     private var dataBytes: Int = 0        // PCM payload bytes currently on disk (excludes the 44-byte header)
     private(set) var samplesWritten = 0
@@ -73,15 +73,15 @@ actor AudioRecorder {
                           userInfo: [NSLocalizedDescriptionKey: "could not create \(url.path)"])
         }
         let h = try FileHandle(forWritingTo: url)
-        h.write(AudioRecorder.wavHeader(sampleRate: Int(sampleRate), dataBytes: 0))
-        handle = h
+        try h.write(contentsOf: AudioRecorder.wavHeader(sampleRate: Int(sampleRate), dataBytes: 0))
+        file = FollowingFile(path: url.path, handle: h)
     }
 
     /// Buffer one chunk of already-resampled 16kHz mono Float32 samples. Flushes to disk once the
     /// buffer crosses the flush threshold. Awaited by the tee - which runs off the capture thread
     /// already - so no realtime thread ever blocks on the write.
     func append(_ samples: [Float]) {
-        guard handle != nil, !truncated else { return }
+        guard file != nil, !truncated else { return }
         buffer.append(contentsOf: samples)
         if buffer.count >= flushThreshold {
             flushBuffer()
@@ -91,9 +91,9 @@ actor AudioRecorder {
     /// Flush any remaining buffered samples and close the file. Idempotent.
     func finish() {
         flushBuffer()
-        if let fd = handle?.fileDescriptor { AudioRecorder.fullSync(fd) }
-        try? handle?.close()
-        handle = nil
+        if let fd = file?.fileDescriptor { AudioRecorder.fullSync(fd) }
+        file?.close()
+        file = nil
     }
 
     /// Flush through the drive's write cache (power-loss durable). Falls back to plain fsync if the
@@ -107,7 +107,7 @@ actor AudioRecorder {
     // and stops further writes, but never throws into the caller - a dead disk must not kill an
     // in-progress meeting.
     private func flushBuffer() {
-        guard let handle, !buffer.isEmpty else { return }
+        guard let file, !buffer.isEmpty else { return }
         let frames = buffer.count
         var pcm = Data(capacity: frames * 2)
         for f in buffer {
@@ -129,25 +129,31 @@ actor AudioRecorder {
             // both writes: durably land the data BEFORE the header that advertises it. Do not
             // "optimize" this into a single trailing fsync - that reintroduces the over-report window.
             //
-            // 1. Append PCM at the current end of file.
-            try handle.seek(toOffset: UInt64(AudioRecorder.headerSize + dataBytes))
-            try handle.write(contentsOf: pcm)
-            // 2. Make the DATA durable before any header can point at it. On macOS plain fsync only
-            //    pushes to the drive's volatile cache (survives a process/OS crash, NOT power loss);
-            //    F_FULLFSYNC flushes through it, which is what makes the power-loss claim hold. Both
-            //    fsyncs run on the actor executor (~1/s), never on the capture thread, so the barriers
-            //    can't cause dropouts.
-            AudioRecorder.fullSync(handle.fileDescriptor)
-            dataBytes += pcm.count
+            // Every write is positioned from `before`, so a rerun after the file is reopened
+            // rewrites the same bytes.
+            let before = dataBytes
+            let after = before + pcm.count
+            try file.perform(expectedSize: UInt64(AudioRecorder.headerSize + before)) { handle in
+                // 1. Append PCM at the current end of file.
+                try handle.seek(toOffset: UInt64(AudioRecorder.headerSize + before))
+                try handle.write(contentsOf: pcm)
+                // 2. Make the DATA durable before any header can point at it. On macOS plain fsync only
+                //    pushes to the drive's volatile cache (survives a process/OS crash, NOT power loss);
+                //    F_FULLFSYNC flushes through it, which is what makes the power-loss claim hold. Both
+                //    fsyncs run on the actor executor (~1/s), never on the capture thread, so the barriers
+                //    can't cause dropouts.
+                AudioRecorder.fullSync(handle.fileDescriptor)
+                // 3. Now patch the two size fields to cover the just-durable data (write-then-patch: a
+                //    crash before step 4's fsync under-reports, never over-reports).
+                try handle.seek(toOffset: 4)
+                try handle.write(contentsOf: AudioRecorder.le32(UInt32(36 + after)))   // RIFF chunk size
+                try handle.seek(toOffset: 40)
+                try handle.write(contentsOf: AudioRecorder.le32(UInt32(after)))        // data chunk size
+                // 4. Make the HEADER durable. Only after this does a power-loss reader see the new frames.
+                AudioRecorder.fullSync(handle.fileDescriptor)
+            }
+            dataBytes = after
             samplesWritten += frames
-            // 3. Now patch the two size fields to cover the just-durable data (write-then-patch: a
-            //    crash before step 4's fsync under-reports, never over-reports).
-            try handle.seek(toOffset: 4)
-            try handle.write(contentsOf: AudioRecorder.le32(UInt32(36 + dataBytes)))   // RIFF chunk size
-            try handle.seek(toOffset: 40)
-            try handle.write(contentsOf: AudioRecorder.le32(UInt32(dataBytes)))        // data chunk size
-            // 4. Make the HEADER durable. Only after this does a power-loss reader see the new frames.
-            AudioRecorder.fullSync(handle.fileDescriptor)
             buffer.removeAll(keepingCapacity: true)
         } catch {
             markTruncated("write failed: \(error)")

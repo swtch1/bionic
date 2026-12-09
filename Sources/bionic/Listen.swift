@@ -97,7 +97,7 @@ func runListen() async throws {
     if recordDir != nil {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outPathResolved)
     }
-    let writer = TurnWriter(handle: handle, startSeq: startSeq)
+    let writer = TurnWriter(path: outPathResolved, handle: handle, startSeq: startSeq)
     let merger = TurnMerger(writer: writer)
 
     // MARK: Stop handling, installed FIRST - before model loading and capture startup, which

@@ -57,7 +57,7 @@ struct Turn: Codable {
     var bleed: Bool? = nil
 }
 
-func err(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+func err(_ s: String) { StdioFollower.shared.writeStderr(Data((s + "\n").utf8)) }
 
 /// Consume the value token following `flag` at `args[i]`, advancing `i` past both. One shared
 /// implementation behind every subcommand's arg parser; `noun` parameterizes the only per-site
@@ -223,7 +223,9 @@ func openTurnOutput(outPath: String, appendFlag: Bool) -> (handle: FileHandle, s
     guard let handle = FileHandle(forWritingAtPath: outPath) else {
         err("Could not open \(outPath) for writing."); exit(1)
     }
-    handle.seekToEndOfFile()
+    do { try handle.seekToEnd() } catch {
+        err("Could not seek to the end of \(outPath): \(error)"); exit(1)
+    }
     err("Appending JSONL turns to \(outPath)")
     return (handle, startSeq)
 }
@@ -594,6 +596,10 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "enroll" {
     runBlocking(runSelfTestReview)
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-record-crash" {
     runBlocking(runSelfTestRecordCrash)
+} else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-fileswap" {
+    runBlocking(runSelfTestFileSwap)
+} else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-fileswap-child" {
+    runBlocking(runSelfTestFileSwapChild)
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-session" {
     runBlocking(runSelfTestSession)
 } else if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--selftest-vadthrow" {
